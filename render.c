@@ -50,7 +50,12 @@ static void page(cups_raster_t *out, CGPDFPageRef pdf, CGImageRef image, bool gr
     CGContextFillRect(ctx, CGRectMake(0, 0, w, height));
     CGContextClipToRect(ctx, area);
     if (pdf) {
-        CGContextConcatCTM(ctx, CGPDFPageGetDrawingTransform(pdf, kCGPDFCropBox, area, 0, true));
+        // PDF 변환은 큰 페이지를 줄이기만 하므로 먼저 1포인트를 1/72인치로 맞춘다.
+        CGFloat pixelsPerPoint = h.HWResolution[0] / 72.0;
+        CGContextScaleCTM(ctx, pixelsPerPoint, pixelsPerPoint);
+        CGRect points = CGRectApplyAffineTransform(area, CGAffineTransformMakeScale(
+            1 / pixelsPerPoint, 1 / pixelsPerPoint));
+        CGContextConcatCTM(ctx, CGPDFPageGetDrawingTransform(pdf, kCGPDFCropBox, points, 0, true));
         CGContextDrawPDFPage(ctx, pdf);
     } else {
         double iw = CGImageGetWidth(image), ih = CGImageGetHeight(image);

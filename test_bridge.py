@@ -131,20 +131,27 @@ class Bridge(unittest.IsolatedAsyncioTestCase):
             ("pdf", 2, 1),
             ("urf", 1, 1),
             ("urf", 2, 3),
+            ("jpeg", 1, 1),
             ("jpeg", 1, 3),
+            ("png", 1, 1),
             ("png", 1, 3),
+            ("pwg-raster", 1, 1),
             ("pwg-raster", 1, 3),
         ]
         self.rng.shuffle(cases)
         for kind, pages, channels in cases:
-            with self.subTest(seed=self.seed, kind=kind, pages=pages):
+            with self.subTest(
+                seed=self.seed, kind=kind, pages=pages, channels=channels
+            ):
                 data = sample(kind, pages, channels)
                 fmt = "application/pdf" if kind == "pdf" else "image/" + kind
                 copies = self.rng.randint(2, 99)
                 options = {
                     "copies": copies,
                     "print_color_mode": "monochrome"
-                    if channels == 1 and kind == "pdf"
+                    if channels == 1 and kind in ("pdf", "jpeg", "png")
+                    else "color"
+                    if channels == 3
                     else "auto",
                 }
                 if pages == 1:
@@ -184,13 +191,22 @@ class Bridge(unittest.IsolatedAsyncioTestCase):
                     capture_output=True,
                     check=False,
                 )
-                self.assertEqual(
-                    (output.returncode, output.stdout.splitlines()),
-                    (
-                        0,
-                        [b"600 600 18 1" if channels == 1 else b"600 600 19 1"] * pages,
-                    ),
-                )
+                self.assertEqual(output.returncode, 0)
+                self.assertEqual(len(output.stdout.splitlines()), pages)
+                for line in output.stdout.splitlines():
+                    dx, dy, space, count, left, right, top, bottom = map(
+                        int, line.split()
+                    )
+                    self.assertEqual(
+                        (dx, dy, space, count),
+                        (600, 600, 18 if channels == 1 else 19, 1),
+                    )
+                    # A4를 채운 문서는 상하 여백 사이에 들어가고 가로세로 비율을 유지한다.
+                    self.assertEqual((top, bottom), (119, 6895), line)
+                    self.assertGreaterEqual(left, 81)
+                    self.assertLessEqual(right, 4878)
+                    self.assertAlmostEqual(left, 4959 - right, delta=1)
+                    self.assertAlmostEqual(right - left + 1, 6777 * 210 / 297, delta=5)
                 self.assertEqual(self.received, [])
 
     async def test_delivery(self):
