@@ -13,20 +13,24 @@ import jobs
 import transport
 
 
-async def advertise(config, ip):
+def records(config, caps):
     txt = [
         "txtvers=1",
         "qtotal=1",
         "rp=" + transport.PATH[1:],
         "ty=" + config["name"],
         "product=(" + config["model"] + ")",
-        "Color=T",
-        "Duplex=F",
+        "Color=" + ("T" if caps.color else "F"),
+        "Duplex=" + ("T" if len(caps.sides) > 1 else "F"),
         "PaperMax=legal-A4",
         "UUID=" + config["uuid"],
         "pdl=" + ",".join(ipp.MAGIC),
-        "URF=" + ",".join(ipp.URF),
+        "URF=" + ",".join(caps.urf),
     ]
+    return txt
+
+
+async def advertise(config, ip, caps):
     return await asyncio.create_subprocess_exec(
         Path(__file__).parent / "build/announce",
         config["interface"],
@@ -34,17 +38,32 @@ async def advertise(config, ip):
         "airprint-" + config["uuid"] + ".local.",
         config["name"],
         str(config["port"]),
-        *txt,
+        *records(config, caps),
+        stdout=asyncio.subprocess.PIPE,
         stdin=asyncio.subprocess.PIPE,
     )
 
 
-async def probe(config):
-    try:
-        await transport.locate(config)
-        print("프린터 모델과 UUID 확인", flush=True)
-    except OSError:
-        print("프린터 확인 실패", flush=True)
+async def probe(queue):
+    previous = None
+    while True:
+        if not queue.lock.locked():
+            async with queue.lock:
+                try:
+                    await queue.refresh()
+                    result = "프린터 모델과 UUID 확인"
+                except (OSError, ValueError, asyncio.TimeoutError):
+                    result = "프린터 확인 실패"
+                if result != previous:
+                    print(result, flush=True)
+                    previous = result
+        await asyncio.sleep(30)
+
+
+async def withdraw(process):
+    if process:
+        process.stdin.close()
+        await process.wait()
 
 
 async def main(path):
@@ -55,13 +74,15 @@ async def main(path):
     if ipaddress.IPv4Address(config["printer_ip"]) not in network:
         raise ValueError("프린터 주소가 허용 대역 밖에 있습니다")
     queue = jobs.Queue(config, path.parent)
-    listener = transport.Listener(network, queue.dispatch)
+    listener = transport.Listener(
+        config.get("allowed_cidrs", [config["network"]]), queue.dispatch, queue
+    )
     stop = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
     local = await listener.bind("127.0.0.1", config["port"], "lo0")
-    lan = process = address = None
-    check = asyncio.create_task(probe(config))
+    lan = process = advertised = None
+    check = asyncio.create_task(probe(queue))
     try:
         while not stop.is_set():
             queue.expire()
@@ -77,18 +98,28 @@ async def main(path):
                     ip = None
             except (OSError, ValueError, asyncio.TimeoutError):
                 ip = None
-            if address != ip or (process and process.returncode is not None):
-                if process:
-                    process.stdin.close()
-                    await process.wait()
-                    process = None
+            if queue.address != ip:
                 if lan:
                     lan.close()
                     lan = None
                 if ip:
                     lan = await listener.bind(ip, config["port"], config["interface"])
-                    process = await advertise(config, ip)
-                address = ip
+                queue.address = ip
+            target = (ip, queue.caps) if ip and queue.online else None
+            if advertised != target or (process and process.returncode is not None):
+                queue.advertising = False
+                await withdraw(process)
+                process = None
+                advertised = None
+                if target:
+                    process = await advertise(config, ip, queue.caps)
+                    try:
+                        ready = await asyncio.wait_for(process.stdout.readline(), 4)
+                        if ready == b"OK\n":
+                            queue.advertising = True
+                            advertised = target
+                    except asyncio.TimeoutError:
+                        pass
             try:
                 await asyncio.wait_for(stop.wait(), 5)
             except asyncio.TimeoutError:
@@ -98,9 +129,7 @@ async def main(path):
         local.close()
         if lan:
             lan.close()
-        if process:
-            process.stdin.close()
-            await process.wait()
+        await withdraw(process)
 
 
 if __name__ == "__main__":

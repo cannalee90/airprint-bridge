@@ -6,16 +6,18 @@
 #include <stdlib.h>
 #include <string.h>
 
-static int failed;
+static int failed, registered;
 
 static void record_reply(DNSServiceRef, DNSRecordRef, DNSServiceFlags,
                          DNSServiceErrorType error, void *) {
     if (error) failed = error;
+    else if (++registered == 2) { puts("OK"); fflush(stdout); }
 }
 
 static void service_reply(DNSServiceRef, DNSServiceFlags, DNSServiceErrorType error,
                           const char *, const char *, const char *, void *) {
     if (error) failed = error;
+    else if (++registered == 2) { puts("OK"); fflush(stdout); }
 }
 
 int main(int argc, char **argv) {

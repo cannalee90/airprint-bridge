@@ -4,11 +4,12 @@ import asyncio
 import os
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import ipp
 import transport
+from capabilities import detect
 
 PENDING, HELD, PROCESSING, CANCELED, ABORTED, COMPLETED = 3, 4, 5, 7, 8, 9
 REASONS = {
@@ -27,6 +28,11 @@ class Job:
     copies: int
     mode: str
     created: int
+    media: str
+    dpi: int
+    sides: str
+    started: float = field(default_factory=time.time)
+    ended: float = 0
     state: int = HELD
     fmt: str = ""
     data: bytes = b""
@@ -53,11 +59,17 @@ class Job:
     def finish(self, state):
         self.data = b""
         self.state = state
+        self.ended = time.time()
 
 
 class Queue:
     def __init__(self, config, directory):
         self.config = config
+        self.caps = detect({})
+        self.online = False
+        self.address = None
+        self.upstream = None
+        self.advertising = False
         self.counter = directory / "last-id"
         self.jobs = {}
         self.start = time.monotonic()
@@ -103,7 +115,9 @@ class Queue:
         if op not in ipp.OPS:
             raise ipp.Error(0x501)
         if op == ipp.GET_PRINTER:
-            return ipp.printer(self.config, self.uri, now, active, self.lock.locked())
+            return ipp.printer(
+                self.config, self.uri, now, active, self.lock.locked(), self.caps
+            )
         if op == ipp.GET_JOBS:
             which = attrs.get("which-jobs", "not-completed")
             jobs = [
@@ -143,15 +157,12 @@ class Queue:
                 raise ipp.Error(ipp.BAD)
         else:
             copies = attrs.get("copies", 1)
-            mode = attrs.get("print-color-mode", "auto")
-            if (
-                type(copies) is not int
-                or not 1 <= copies <= 99
-                or mode not in ipp.MODES
-                or attrs.get("sides", "one-sided") != "one-sided"
-                or attrs.get("media", ipp.A4) != ipp.A4
-            ):
+            if type(copies) is not int or not 1 <= copies <= 99:
                 raise ipp.Error(ipp.UNSUPPORTED)
+            try:
+                media, dpi, sides, mode = self.caps.settings(attrs)
+            except ValueError as error:
+                raise ipp.Error(ipp.UNSUPPORTED) from error
             last = op == ipp.PRINT
             if bool(data) != last:
                 raise ipp.Error(ipp.BAD)
@@ -159,7 +170,11 @@ class Queue:
         if attrs.get("compression", "none") != "none":
             raise ipp.Error(0x40F)
         fmt = attrs.get("document-format", "application/pdf")
-        if fmt not in ipp.MAGIC or (data and not data.startswith(ipp.MAGIC[fmt])):
+        if (
+            not isinstance(fmt, str)
+            or fmt not in ipp.MAGIC
+            or (data and not data.startswith(ipp.MAGIC[fmt]))
+        ):
             raise ipp.Error(ipp.FORMAT)
         if op == ipp.VALIDATE:
             return b""
@@ -168,7 +183,7 @@ class Queue:
         if op != ipp.SEND:
             if active >= 8:
                 raise ipp.Error(0x507)
-            job = Job(self.allocate(), copies, mode, now)
+            job = Job(self.allocate(), copies, mode, now, media, dpi, sides)
             self.jobs[job.number] = job
         if data:
             job.fmt, job.data = fmt, data
@@ -179,12 +194,36 @@ class Queue:
             task.add_done_callback(self.tasks.discard)
         return job.describe(self.uri, now)
 
+    async def refresh(self):
+        try:
+            printer = await asyncio.wait_for(transport.locate(self.config), 10)
+        except (OSError, ValueError, asyncio.TimeoutError):
+            self.online = False
+            self.upstream = None
+            raise
+        self.online = True
+        self.caps = printer.caps
+        self.upstream = printer.address
+        return printer
+
     async def process(self, job):
         async with self.lock:
             if job.cancel:
                 return
             job.state = PROCESSING
             try:
+                printer = await self.refresh()
+                if job.cancel:
+                    return
+                options = printer.caps.settings(
+                    {
+                        "media": job.media,
+                        "printer-resolution": job.dpi,
+                        "sides": job.sides,
+                        "print-color-mode": job.mode,
+                    }
+                )
+                media, dpi, sides, mode = options
                 with tempfile.TemporaryFile() as raster:
                     with tempfile.TemporaryFile() as src:
                         src.write(job.data)
@@ -193,19 +232,23 @@ class Queue:
                         await transport.run(
                             Path(__file__).parent / "build/render",
                             job.fmt,
-                            job.mode,
+                            mode,
+                            media,
+                            str(dpi),
+                            sides,
+                            printer.caps.back,
+                            *map(str, printer.caps.margins),
                             stdin=src,
                             stdout=raster,
                             timeout=100,
                         )
                     if job.cancel:
                         return
-                    printer = await transport.locate(self.config)
-                    if job.cancel:
-                        return
                     raster.seek(0)
                     job.submitted = True
-                    number = await printer.submit(raster, job.copies, job.mode)
+                    number = await printer.submit(
+                        raster, job.copies, mode, media, dpi, sides
+                    )
                 await asyncio.wait_for(self.monitor(job, printer, number), 1800)
             except (
                 OSError,

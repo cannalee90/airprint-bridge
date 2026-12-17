@@ -1,8 +1,10 @@
 """실제 프린터를 찾지 않고 loopback에서 IPP 양쪽을 구동한다."""
 
 import asyncio
+import json
 import os
 import random
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -10,9 +12,11 @@ import uuid
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
+import bridge
 import ipp
 import jobs
 import transport
+from capabilities import A4, LETTER
 
 
 def sample(kind, pages=1, channels=3):
@@ -39,6 +43,24 @@ class Bridge(unittest.IsolatedAsyncioTestCase):
             "printer_ip": "127.0.0.1",
             "port": 0,
         }
+        self.attributes: dict = {
+            "document-format-supported": (
+                ipp.MIME,
+                ["application/octet-stream", ipp.PWG],
+            ),
+            "pwg-raster-document-resolution-supported": (ipp.RES, 600),
+            "pwg-raster-document-type-supported": (ipp.KEY, ["srgb_8", "sgray_8"]),
+            "media-default": (ipp.KEY, A4),
+            "media-col-default": (
+                ipp.COLLECTION,
+                {
+                    f"media-{edge}-margin": (ipp.INT, n)
+                    for edge, n in zip(
+                        ("left", "right", "top", "bottom"), (340, 340, 500, 500)
+                    )
+                },
+            ),
+        }
         self.received = []
         self.polls = []
         self.drop = False
@@ -53,9 +75,10 @@ class Bridge(unittest.IsolatedAsyncioTestCase):
         ):
             mock.start()
             self.addCleanup(mock.stop)
+        await self.queue.refresh()
 
     async def listen(self, dispatch):
-        server = await transport.Listener(self.config["network"], dispatch).bind(
+        server = await transport.Listener([self.config["network"]], dispatch).bind(
             "127.0.0.1", 0, "lo0"
         )
         self.addAsyncCleanup(server.wait_closed)
@@ -68,6 +91,7 @@ class Bridge(unittest.IsolatedAsyncioTestCase):
             result = ipp.group(
                 ipp.PRINTER,
                 {
+                    **self.attributes,
                     "printer-make-and-model": (ipp.TEXT, "Mock"),
                     "printer-uuid": (ipp.URI, f"urn:uuid:{self.identity}"),
                 },
@@ -85,6 +109,10 @@ class Bridge(unittest.IsolatedAsyncioTestCase):
     async def request(self, op, data=b"", expected=0, **params):
         tags = {
             "copies": ipp.INT,
+            "media": ipp.KEY,
+            "printer_resolution": ipp.RES,
+            "sides": ipp.KEY,
+            "job_name": ipp.NAME,
             "job_id": ipp.INT,
             "last_document": ipp.BOOL,
             "document_format": ipp.MIME,
@@ -279,18 +307,23 @@ class Bridge(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.received, [])
 
     async def test_access(self):
-        listener = transport.Listener("192.0.2.0/25", self.queue.dispatch)
+        listener = transport.Listener(["192.0.2.0/25"], self.queue.dispatch, self.queue)
         for n in [self.rng.randint(1, 126), self.rng.randint(128, 254)]:
             for method, path, mime, status in [
                 ("POST", "/ipp/print", "application/ipp", 200),
                 ("GET", "/ipp/print", "application/ipp", 405),
+                ("GET", "/", "", 200),
+                ("HEAD", "/healthz", "", 200),
+                ("GET", "/healthz", "", 200),
+                ("POST", "/healthz", "", 404),
+                ("POST", "/", "", 404),
                 ("POST", "/wrong", "application/ipp", 404),
                 ("POST", "/ipp/print", "text/plain", 415),
             ]:
                 reader = asyncio.StreamReader()
                 packet = ipp.message(ipp.GET_PRINTER, 1)
                 reader.feed_data(
-                    f"{method} {path} HTTP/1.1\r\nContent-Type: {mime}\r\nContent-Length: {len(packet)}\r\n\r\n".encode()
+                    f"{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {mime}\r\nContent-Length: {len(packet)}\r\n\r\n".encode()
                     + packet
                 )
                 writer = Mock()
@@ -298,7 +331,7 @@ class Bridge(unittest.IsolatedAsyncioTestCase):
                 writer.get_extra_info.return_value = (f"192.0.2.{n}", 0)
                 await listener.handle(reader, writer)
                 self.assertEqual(
-                    int(writer.write.call_args.args[0].split()[1]),
+                    int(writer.write.call_args_list[0].args[0].split()[1]),
                     status if n < 128 else 403,
                     self.seed,
                 )
@@ -371,3 +404,125 @@ class Bridge(unittest.IsolatedAsyncioTestCase):
             printer = transport.Printer(self.config, "127.0.0.1")
             attrs = await printer.request(ipp.GET_PRINTER)
             self.assertEqual(attrs["printer-make-and-model"], "Mock")
+
+    async def test_web(self):
+        self.config["name"] = "<script>unsafe</script>"
+        self.queue.advertising = True
+        name = str(uuid.uuid4())
+        job = await self.request(ipp.CREATE, job_name=name)
+        listener = transport.Listener(
+            [self.config["network"]], self.queue.dispatch, self.queue
+        )
+        async with await listener.bind("127.0.0.1", 0, "lo0") as server:
+            for path in ["/", "/healthz"]:
+                for method, host, code in [
+                    ("GET", "localhost", 200),
+                    ("HEAD", "127.0.0.1", 200),
+                    ("GET", "untrusted.invalid", 403),
+                ]:
+                    reader, writer = await asyncio.open_connection(
+                        "127.0.0.1", server.sockets[0].getsockname()[1]
+                    )
+                    writer.write(
+                        f"{method} {path} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode()
+                    )
+                    line, fields = await transport.headers(reader)
+                    data = await reader.read()
+                    writer.close()
+                    await writer.wait_closed()
+                    self.assertEqual(int(line.split()[1]), code)
+                    self.assertNotIn(name.encode(), data)
+                    if code != 200 or method == "HEAD":
+                        self.assertEqual(data, b"")
+                    elif path == "/":
+                        self.assertIn(f"#{job['job-id']}".encode(), data)
+                        self.assertIn(b"&lt;script&gt;", data)
+                        self.assertNotIn(b"<script>", data)
+                        self.assertEqual(fields["cache-control"], "no-store")
+                    else:
+                        status = json.loads(data)
+                        self.assertTrue(status["ok"])
+                        self.assertTrue(status["printer"]["online"])
+                        self.assertEqual(status["jobs"]["active"], 1)
+        await self.request(ipp.CANCEL, job_id=job["job-id"])
+
+    async def test_capabilities(self):
+        for paper in [LETTER, A4]:
+            self.attributes = {
+                "document-format-supported": (ipp.MIME, ipp.PWG),
+                "media-supported": (ipp.KEY, [A4, LETTER]),
+                "media-default": (ipp.KEY, paper),
+                "pwg-raster-document-type-supported": (ipp.KEY, "sgray_8"),
+                "pwg-raster-document-resolution-supported": (ipp.RES, 300),
+                "media-left-margin-supported": (
+                    ipp.INT,
+                    [0, self.rng.randint(350, 700)],
+                ),
+                "sides-supported": (ipp.KEY, ["one-sided", "two-sided-long-edge"]),
+            }
+            await self.queue.refresh()
+            attrs = await self.request(ipp.GET_PRINTER)
+            self.assertEqual(attrs["media-default"], paper)
+            self.assertEqual(attrs["printer-resolution-supported"], [300])
+            self.assertEqual(
+                attrs["media-col-default"]["media-left-margin"],
+                self.attributes["media-left-margin-supported"][1][1],
+            )
+            self.assertFalse(attrs["color-supported"])
+            self.assertIn("two-sided-long-edge", attrs["sides-supported"])
+            txt = bridge.records(self.config, self.queue.caps)
+            self.assertIn("Color=F", txt)
+            self.assertIn("Duplex=T", txt)
+            self.assertIn("URF=" + ",".join(attrs["urf-supported"]), txt)
+            self.assertIn("RS300", attrs["urf-supported"])
+            self.assertNotIn("SRGB24", attrs["urf-supported"])
+            await self.request(ipp.VALIDATE, print_color_mode="color", expected=0x40B)
+            await self.request(ipp.VALIDATE, printer_resolution=600, expected=0x40B)
+            job = await self.request(
+                ipp.PRINT, sample("pdf"), sides="two-sided-long-edge"
+            )
+            await self.terminal(job["job-id"], 9)
+            options, raster = self.received.pop()
+            self.assertEqual(
+                (options["media"], options["printer-resolution"], options["sides"]),
+                (paper, 300, "two-sided-long-edge"),
+            )
+            self.assertEqual(struct.unpack_from(">II", raster, 280), (300, 300))
+            self.assertEqual(
+                struct.unpack_from(">II", raster, 376),
+                (2550, 3300) if paper == LETTER else (2480, 3507),
+            )
+            self.assertEqual(struct.unpack_from(">I", raster, 404)[0], 18)
+            self.assertEqual(struct.unpack_from(">I", raster, 276)[0], 1)
+
+    async def test_missing_and_incompatible(self):
+        self.attributes = {"document-format-supported": (ipp.MIME, ipp.PWG)}
+        await self.queue.refresh()
+        attrs = await self.request(ipp.GET_PRINTER)
+        self.assertEqual(
+            (
+                attrs["media-default"],
+                attrs["printer-resolution-default"],
+                attrs["color-supported"],
+                attrs["sides-supported"],
+            ),
+            (A4, 300, False, ["one-sided"]),
+        )
+        self.attributes["printer-resolution-supported"] = (ipp.RES, [300, 600])
+        await self.queue.refresh()
+        self.assertEqual(
+            (await self.request(ipp.GET_PRINTER))["printer-resolution-default"], 600
+        )
+        for key, value in [
+            ("document-format-supported", (ipp.MIME, "application/pdf")),
+            ("pwg-raster-document-type-supported", (ipp.KEY, "black_1")),
+            (
+                "pwg-raster-document-resolution-supported",
+                (ipp.RES, self.rng.randint(700, 1200)),
+            ),
+            ("media-supported", (ipp.KEY, "iso_a5_148x210mm")),
+        ]:
+            with patch.dict(self.attributes, {key: value}):
+                with self.assertRaises(OSError):
+                    await self.queue.refresh()
+                self.assertFalse(self.queue.online)

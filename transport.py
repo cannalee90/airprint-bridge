@@ -8,6 +8,8 @@ from http import HTTPStatus
 from urllib.parse import urlsplit
 
 import ipp
+import status as web
+from capabilities import detect, values
 
 PATH = "/ipp/print"
 IP_BOUND_IF = 25  # macOS netinet/in.h
@@ -59,14 +61,39 @@ def reply(writer, status, data=b""):
 
 
 class Listener:
-    def __init__(self, network, dispatch):
-        self.network = ipaddress.IPv4Network(network)
+    def __init__(self, networks, dispatch, queue=None):
+        self.queue = queue
+        self.networks = [ipaddress.IPv4Network(n) for n in networks]
         self.dispatch = dispatch
         self.active = 0
 
     async def receive(self, reader, writer):
         line, fields = await headers(reader)
         method, path, _version = line.split()
+        if method in ("GET", "HEAD") and self.queue is not None and path != PATH:
+            if path not in ("/", "/healthz"):
+                return reply(writer, 404)
+            host = fields.get("host", "").split(":")[0].rstrip(".")
+            if host not in (
+                "localhost",
+                "127.0.0.1",
+                self.queue.address,
+                "airprint-" + self.queue.config["uuid"] + ".local",
+            ):
+                return reply(writer, 403)
+            mime, data = web.page(self.queue, path)
+            writer.write(
+                (
+                    f"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {len(data)}\r\n"
+                    "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+                    "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode()
+            )
+            if method == "GET":
+                writer.write(data)
+            await writer.drain()
+            return
         if method != "POST":
             return reply(writer, 405)
         if path != PATH:
@@ -85,7 +112,9 @@ class Listener:
         self.active += 1
         try:
             addr = ipaddress.IPv4Address(writer.get_extra_info("peername")[0])
-            if not addr.is_loopback and addr not in self.network:
+            if not addr.is_loopback and not any(
+                addr in network for network in self.networks
+            ):
                 reply(writer, 403)
             elif self.active > 4:
                 reply(writer, 503)
@@ -142,8 +171,9 @@ async def discover(config):
         url = urlsplit(line)
         if (
             url.scheme == "ipp"
-            and url.path == PATH
+            and url.path == config.get("printer_path", PATH)
             and url.port == config["printer_port"]
+            and url.hostname
             and url.hostname.endswith(".local")
         ):
             records = await asyncio.get_running_loop().getaddrinfo(
@@ -163,7 +193,8 @@ class Printer:
         self.address = address
         self.interface = config["interface"]
         self.port = config["printer_port"]
-        self.uri = f"ipp://{address}:{self.port}{PATH}"
+        self.path = config.get("printer_path", PATH)
+        self.uri = f"ipp://{address}:{self.port}{self.path}"
 
     async def exchange(self, operation, attrs, groups, document):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -187,7 +218,7 @@ class Printer:
                 os.fstat(document.fileno()).st_size if document else 0
             )
             writer.write(
-                f"POST {PATH} HTTP/1.1\r\nHost: {self.address}:{self.port}\r\nContent-Type: application/ipp\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n".encode()
+                f"POST {self.path} HTTP/1.1\r\nHost: {self.address}:{self.port}\r\nContent-Type: application/ipp\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n".encode()
                 + packet
             )
             if document:
@@ -213,12 +244,48 @@ class Printer:
             self.exchange(op, attrs or {}, groups, document), 120 if document else 8
         )
 
-    async def submit(self, document, copies, mode):
+    async def inspect(self):
+        attrs = await self.request(
+            ipp.GET_PRINTER,
+            {
+                "requested-attributes": (
+                    ipp.KEY,
+                    [
+                        "printer-make-and-model",
+                        "printer-uuid",
+                        "ipp-versions-supported",
+                        "document-format-supported",
+                        "pwg-raster-document-resolution-supported",
+                        "printer-resolution-supported",
+                        "printer-resolution-default",
+                        "pwg-raster-document-type-supported",
+                        "color-supported",
+                        "media-default",
+                        "media-supported",
+                        "media-col-default",
+                        "sides-supported",
+                        "pwg-raster-document-sheet-back",
+                        "media-left-margin-supported",
+                        "media-right-margin-supported",
+                        "media-top-margin-supported",
+                        "media-bottom-margin-supported",
+                    ],
+                )
+            },
+        )
+        if ipp.PWG not in values(
+            attrs, "document-format-supported"
+        ) or "2.0" not in values(attrs, "ipp-versions-supported", "2.0"):
+            raise ValueError("IPP 2.0과 PWG Raster 지원을 확인할 수 없습니다")
+        self.caps = detect(attrs)
+        return attrs
+
+    async def submit(self, document, copies, mode, media, dpi, sides):
         options = {
             "copies": (ipp.INT, copies),
-            "media": (ipp.KEY, ipp.A4),
-            "sides": (ipp.KEY, "one-sided"),
-            "printer-resolution": (ipp.RES, 600),
+            "media": (ipp.KEY, media),
+            "sides": (ipp.KEY, sides),
+            "printer-resolution": (ipp.RES, dpi),
         }
         if mode != "auto":
             options["print-color-mode"] = (ipp.KEY, mode)
@@ -244,15 +311,7 @@ async def locate(config):
             continue
         printer = Printer(config, ip)
         try:
-            attrs = await printer.request(
-                ipp.GET_PRINTER,
-                {
-                    "requested-attributes": (
-                        ipp.KEY,
-                        ["printer-make-and-model", "printer-uuid"],
-                    )
-                },
-            )
+            attrs = await printer.inspect()
         except (
             ValueError,
             OSError,
@@ -263,8 +322,8 @@ async def locate(config):
             continue
         if (
             attrs.get("printer-make-and-model") == config["model"]
-            and attrs.get("printer-uuid", "").lower()
-            == "urn:uuid:" + config["printer_uuid"]
+            and isinstance(attrs.get("printer-uuid"), str)
+            and attrs["printer-uuid"].lower() == "urn:uuid:" + config["printer_uuid"]
         ):
             return printer
     raise OSError("대상 프린터를 확인할 수 없음")

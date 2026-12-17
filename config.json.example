@@ -1,7 +1,9 @@
 {
   "name": "Example AirPrint",
-  "interface": "<ETHERNET_INTERFACE>",
+  "interface": "<NETWORK_INTERFACE>",
   "network": "192.0.2.0/24",
+  "allowed_cidrs": ["192.0.2.0/24"],
+  "printer_path": "/ipp/print",
   "port": 8765,
   "uuid": "<BRIDGE_UUID>",
   "printer_ip": "192.0.2.10",

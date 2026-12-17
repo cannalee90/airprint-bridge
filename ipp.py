@@ -2,6 +2,8 @@
 
 import struct
 
+from capabilities import EDGES, SIZES
+
 PRINT, VALIDATE, CREATE, SEND = 2, 4, 5, 6
 CANCEL, GET_JOB, GET_JOBS, GET_PRINTER = 8, 9, 10, 11
 OPS = [PRINT, VALIDATE, CREATE, SEND, CANCEL, GET_JOB, GET_JOBS, GET_PRINTER]
@@ -18,7 +20,6 @@ TEXT, NAME, KEY, URI, CHARSET, LANG, MIME, MEMBER = (
     0x49,
     0x4A,
 )
-A4 = "iso_a4_210x297mm"
 PWG = "image/pwg-raster"
 MAGIC = {
     "application/pdf": b"%PDF-",
@@ -27,8 +28,6 @@ MAGIC = {
     "image/jpeg": b"\xff\xd8\xff",
     "image/png": b"\x89PNG\r\n\x1a\n",
 }
-URF = ["W8", "SRGB24", "RS300-600", "DM1", "CP1"]
-MODES = ["auto", "color", "monochrome"]
 BAD, FORBIDDEN, MISSING, FORMAT, UNSUPPORTED, MULTIPLE = (
     0x400,
     0x404,
@@ -96,7 +95,8 @@ def parse(data):
     version, code, req = struct.unpack_from(">HHi", data)
     offset = 8
     attrs = {}
-    depth = 0
+    stack: list[dict] = [attrs]
+    previous = member = ""
 
     def read():
         nonlocal offset
@@ -112,41 +112,70 @@ def parse(data):
     while offset < min(len(data), 65536):
         tag = data[offset]
         offset += 1
-        if tag == END and not depth:
+        if tag == END and len(stack) == 1:
             return version, code, req, attrs, data[offset:]
         if tag < 16:
-            if depth or not tag:
+            if len(stack) != 1 or not tag:
                 raise ValueError
+            previous = ""
             continue
         name, raw = read().decode("ascii"), read()
         if tag == END_COLLECTION:
-            depth -= 1
-            if depth < 0:
+            if len(stack) < 2:
                 raise ValueError
-        elif name and not depth:
-            if tag in (INT, ENUM):
-                if len(raw) != 4:
-                    raise ValueError
-                attrs[name] = int.from_bytes(raw, "big", signed=True)
-            elif tag == BOOL:
-                if raw not in (b"\0", b"\1"):
-                    raise ValueError
-                attrs[name] = bool(raw[0])
-            elif tag in (TEXT, NAME, KEY, URI, CHARSET, LANG, MIME):
-                attrs[name] = raw.decode()
-        if tag == COLLECTION:
-            depth += 1
+            stack.pop()
+            continue
+        if tag == MEMBER:
+            if len(stack) < 2:
+                raise ValueError
+            member = raw.decode("ascii")
+            continue
+        if len(stack) > 1:
+            name, member = member, ""
+        else:
+            previous = name or previous
+            name = previous
+        if tag in (INT, ENUM):
+            if len(raw) != 4:
+                raise ValueError
+            value = int.from_bytes(raw, "big", signed=True)
+        elif tag == BOOL:
+            if raw not in (b"\0", b"\1"):
+                raise ValueError
+            value = bool(raw[0])
+        elif tag == RES:
+            if len(raw) != 9:
+                raise ValueError
+            x, y, unit = struct.unpack(">iiB", raw)
+            value = x if x == y and unit == 3 else 0
+        elif tag in (TEXT, NAME, KEY, URI, CHARSET, LANG, MIME):
+            value = raw.decode()
+        elif tag == COLLECTION:
+            if len(stack) > 8:
+                raise ValueError
+            value = {}
+        else:
+            continue
+        if name.endswith("-supported") and name not in (
+            "color-supported",
+            "multiple-document-jobs-supported",
+        ):
+            stack[-1].setdefault(name, []).append(value)
+        elif name:
+            stack[-1][name] = value
+        if isinstance(value, dict):
+            stack.append(value)
     raise ValueError
 
 
-def printer(config, uri, uptime, queued, busy):
+def printer(config, uri, uptime, queued, busy, caps):
     name = config["name"]
-    size = {"x-dimension": (INT, 21000), "y-dimension": (INT, 29700)}
-    margins = {
-        f"media-{edge}-margin": (INT, n)
-        for edge, n in (("top", 500), ("bottom", 500), ("left", 340), ("right", 340))
-    }
-    media = {"media-size": (COLLECTION, size), **margins}
+    sizes = [
+        {"x-dimension": (INT, SIZES[p][0]), "y-dimension": (INT, SIZES[p][1])}
+        for p in caps.papers
+    ]
+    margins = {f"media-{edge}-margin": (INT, n) for edge, n in zip(EDGES, caps.margins)}
+    media = [{"media-size": (COLLECTION, size), **margins} for size in sizes]
     attrs = {
         "printer-uri-supported": (URI, uri),
         "printer-uuid": (URI, "urn:uuid:" + config["uuid"]),
@@ -154,7 +183,10 @@ def printer(config, uri, uptime, queued, busy):
         "printer-info": (TEXT, name),
         "printer-location": (TEXT, ""),
         "printer-make-and-model": (TEXT, name),
-        "printer-more-info": (URI, uri.replace("ipp:", "http:")),
+        "printer-more-info": (
+            URI,
+            uri.replace("ipp:", "http:").removesuffix("ipp/print"),
+        ),
         "printer-state": (ENUM, 4 if busy else 3),
         "printer-state-reasons": (KEY, "none"),
         "printer-is-accepting-jobs": (BOOL, queued < 8),
@@ -171,16 +203,16 @@ def printer(config, uri, uptime, queued, busy):
         "compression-supported": (KEY, "none"),
         "document-format-default": (MIME, "application/pdf"),
         "document-format-supported": (MIME, list(MAGIC)),
-        "urf-supported": (KEY, URF),
-        "pwg-raster-document-type-supported": (KEY, ["srgb_8", "sgray_8"]),
-        "pwg-raster-document-resolution-supported": (RES, [300, 600]),
+        "urf-supported": (KEY, caps.urf),
+        "pwg-raster-document-type-supported": (KEY, list(caps.types)),
+        "pwg-raster-document-resolution-supported": (RES, list(caps.resolutions)),
         "copies-supported": (RANGE, (1, 99)),
         "copies-default": (INT, 1),
-        "color-supported": (BOOL, True),
-        "print-color-mode-supported": (KEY, MODES),
+        "color-supported": (BOOL, caps.color),
+        "print-color-mode-supported": (KEY, caps.modes),
         "print-color-mode-default": (KEY, "auto"),
-        "media-col-supported": (KEY, list(media)),
-        "media-size-supported": (COLLECTION, size),
+        "media-col-supported": (KEY, list(media[0])),
+        "media-size-supported": (COLLECTION, sizes),
         **{key + "-supported": value for key, value in margins.items()},
         "job-creation-attributes-supported": (
             KEY,
@@ -198,16 +230,22 @@ def printer(config, uri, uptime, queued, busy):
         "multiple-operation-time-out": (INT, 120),
         "multiple-operation-time-out-action": (KEY, "abort-job"),
     }
-    for key, value in {"media": (KEY, A4), "media-col": (COLLECTION, media)}.items():
-        for suffix in (
-            "default",
-            "ready",
-            "database" if key == "media-col" else "supported",
-        ):
-            attrs[key + "-" + suffix] = value
+    attrs.update(
+        {
+            "media-default": (KEY, caps.papers[0]),
+            "media-ready": (KEY, caps.papers[0]),
+            "media-supported": (KEY, list(caps.papers)),
+            "media-col-default": (COLLECTION, media[0]),
+            "media-col-ready": (COLLECTION, media[0]),
+            "media-col-database": (COLLECTION, media),
+            "sides-default": (KEY, "one-sided"),
+            "sides-supported": (KEY, list(caps.sides)),
+            "printer-resolution-default": (RES, caps.resolutions[-1]),
+            "printer-resolution-supported": (RES, list(caps.resolutions)),
+            "pwg-raster-document-sheet-back": (KEY, caps.back),
+        }
+    )
     for key, value in {
-        "sides": (KEY, "one-sided"),
-        "printer-resolution": (RES, 600),
         "print-quality": (ENUM, 4),
         "finishings": (ENUM, 3),
         "output-bin": (KEY, "face-up"),

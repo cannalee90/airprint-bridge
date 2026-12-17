@@ -1,25 +1,75 @@
-# airprint-bridge
+# AirPrint Bridge for macOS
 
-macOS에서 AirPrint 요청을 받아 A4 단면 600dpi PWG Raster로 변환하고 IPP 프린터에 보냅니다. macOS의 CoreGraphics, ImageIO, libcups와 Bonjour를 씁니다. 가상 머신과 별도 프린터 드라이버는 필요 없습니다.
+[한국어](README.ko.md) · [MIT license](LICENSE)
 
-**신뢰하는 유선 LAN에만 연결하세요.** 인증과 TLS가 없습니다. 허용 대역의 기기는 작업을 보내거나 취소할 수 있고 문서는 평문으로 전송됩니다. 프린터 모델과 UUID 검사는 잘못된 기기로 전송할 가능성을 낮추지만 기기의 신원을 암호학적으로 증명하지 않습니다.
+Share an IPP network printer with iPhone, iPad and Mac. A logged-in Mac advertises the printer over Bonjour and converts each document to PWG Raster with CoreGraphics, ImageIO and libcups. It needs no VM, vendor driver or Python packages.
 
-## 실행
+**Use a trusted LAN only.** Anyone on the allowed network can print, cancel jobs and read status. Traffic is unencrypted. Never forward the port to the internet.
 
-1. macOS Command Line Tools와 Python 3.9 이상을 준비하고 저장소에서 `make`를 실행합니다.
-2. `config.json.example`을 저장소 밖의 전용 폴더에 복사합니다. 해당 폴더에는 작업 번호를 기록하므로 실행 계정에 쓰기 권한이 필요합니다.
-3. 표시 이름과 유선 인터페이스, IPv4 허용 대역, 두 포트와 프린터 주소를 실제 값으로 바꿉니다. `uuidgen`으로 브리지 UUID를 한 번 생성해 보관합니다. 프린터의 `Get-Printer-Attributes` 결과에서 `printer-make-and-model`과 `printer-uuid`를 확인합니다. UUID는 `urn:uuid:`를 빼고 입력합니다.
-4. `/usr/bin/python3 bridge.py "$CONFIG"`를 실행합니다. 환경 변수 `CONFIG`에는 설정 파일의 절대 경로를 지정합니다. 자동 실행하려면 사용자 LaunchAgent의 ProgramArguments에 인터프리터, 스크립트, 설정 파일의 절대 경로를 차례로 넣고 RunAtLoad와 KeepAlive를 켭니다. 로그인 세션과 로컬 네트워크 접근 권한이 필요합니다.
+## Check compatibility in about 10 seconds
 
-브리지는 유선 IPv4와 loopback에서 `/ipp/print`로 들어오는 IPP 요청을 받습니다. 5초마다 유선 주소를 확인합니다. Bonjour에서 프린터 UUID로 검색하고 설정한 주소도 후보로 확인합니다. 프린터는 같은 허용 대역에 있어야 하며 IPP 2.0, 경로 `/ipp/print`, PWG Raster의 srgb_8과 sgray_8을 지원해야 합니다.
+Download the source from **Code → Download ZIP** or clone this repository. Keep the folder in a permanent location. Open Terminal in the folder. You need macOS Command Line Tools with Python 3.9 or later and Clang with C2x support. Run `xcode-select --install` first if needed.
 
-## 처리 범위
+```sh
+/usr/bin/python3 -B setup.py --discover-only
+```
 
-- PDF, JPEG, PNG, URF, PWG Raster를 받습니다. 래스터 입력은 300 또는 600dpi의 8비트 흑백과 24비트 sRGB를 지원합니다. 한 작업에 문서 하나를 받으며 여러 페이지를 처리합니다. 위아래 5mm와 좌우 3.4mm 이상을 비웁니다. 부수는 프린터에 1~99부로 지정합니다.
-- 동시 요청 4개, 요청당 45초와 64MiB, 미완료 작업 8개, 대기 문서 합계 128MiB로 제한합니다. 문서 전송이 끝나지 않은 작업은 생성 후 120초에 만료됩니다.
-- 변환 프로세스는 최대 30쪽, 이미지와 래스터는 쪽당 5천만 픽셀과 축당 16,000픽셀로 제한합니다. CPU 90초, 경과 시간 100초, 출력 512MiB를 제한하고 메모리 점유량이 768MiB를 넘으면 종료합니다.
-- 작업은 순서대로 처리합니다. 전송 실패나 시간 초과 시 자동으로 다시 보내지 않습니다. 프린터에서 이미 출력했을 수 있으므로 다시 요청하기 전에 확인하세요. 문서 임시 파일은 열자마자 이름을 지우고 처리 단계가 끝나면 닫습니다. 재시작하면 작업 목록은 사라지고 마지막 작업 번호만 유지됩니다.
+A numbered entry means the printer replied to an IPP query and passed the compatibility checks. The command sends no print job. If you see an AirPrint notice, try the existing printer first. The CLI and status page use Korean labels.
 
-## 검증
+- Requires Bonjour `_ipp._tcp` on the same private IPv4 LAN, IPP 2.0, `image/pwg-raster`, a model and a stable printer UUID. USB-only, authenticated and IPPS-only printers are outside this release.
+- Supports A4 and US Letter, square 300 or 600 dpi and 8-bit grayscale or 24-bit sRGB. The bridge uses the reported default paper when supported, the highest compatible resolution and the available sides. It prefers margins from the default media collection, then the largest reported value for each edge.
+- Missing optional attributes fall back to the general printer resolution, then 300 dpi, A4, grayscale, simplex and 6.35 mm margins. Explicitly incompatible capabilities are rejected. Discovery cannot guarantee paper feed, duplex orientation or print quality.
 
-`make check`로 C 정적 분석과 문법 검사, Python 컴파일을 실행합니다. `make test`는 loopback 모의 프린터를 사용하며 종이를 출력하지 않습니다. `SEED=7 make test`로 입력을 고정할 수 있습니다. 거부 사례에서 변환 오류와 작업 실패 로그가 나옵니다. Python 추가 검사는 `uvx ruff check --target-version py39 *.py`와 `uvx ty check --python-version 3.9 .`로 실행합니다.
+## Three-minute setup
+
+1. Turn on the printer. Connect the Mac to the same network by Ethernet or Wi-Fi. Stay signed in.
+2. Run `/usr/bin/python3 -B setup.py`. Enter the printer number. Check the address and network shown, then type `y` to build the helpers and start sharing.
+3. Allow **Python** local network access when macOS asks. Open the printed status URL and wait for the printer to come online. In the iOS or macOS print dialog, select the advertised name.
+
+Preview step 2 with `/usr/bin/python3 -B setup.py --dry-run --printer 1`. For an unattended installation use `--non-interactive --printer 1` only after checking the current list. Numbers can change. Optional flags include `--interface` for a physical network device, `--name` for the shared name and `--port` for the single listening port.
+
+Setup creates `~/.config/airprint-bridge/config.json` with mode 0600 and `~/Library/LaunchAgents/com.local.airprint-bridge.plist`. It refuses to replace either file. Keep the generated UUID and the job counter. To narrow access, edit `allowed_cidrs` in the local configuration and restart. See [the example](config.json.example). The service starts at login and stops at logout. Keep the Mac awake.
+
+## How it works
+
+```mermaid
+flowchart LR
+  Client[iPhone / iPad / Mac] -->|Bonjour and IPP| Bridge[Mac LaunchAgent]
+  Monitor[Browser or monitor] -->|GET on same port| Bridge
+  Bridge -->|one document at a time| Renderer[CoreGraphics / ImageIO / libcups]
+  Renderer -->|PWG Raster| Bridge
+  Bridge -->|IPP| Printer[Network printer]
+```
+
+The bridge accepts PDF, JPEG, PNG, URF and PWG Raster. It checks the printer model and UUID before processing each job. It sends the requested copy count once and never retries an uncertain submission. Identity checks do not authenticate the printer.
+
+## Status and monitoring
+
+Open the setup URL or use the local endpoint below. Replace the example port with the configured one.
+
+```sh
+curl -fsS http://127.0.0.1:8765/healthz
+```
+
+`GET /` shows the listener, bridge UUID, printer capabilities and ten recent jobs. No document, job title or submitting user is shown. `GET /healthz` returns JSON containing `ok`, `uptime_seconds`, `advertising`, `printer.online`, `printer.model`, `printer.address`, `jobs.active` and `jobs.retained`. Check `ok` in your monitor. HTTP 200 means the bridge answered even if the printer is offline. Both routes support HEAD and read cached state. The bridge checks the printer about every 30 seconds while idle. Reload for updates.
+
+## Troubleshooting and limits
+
+- **No printer found** — Check Bonjour, Wi-Fi client isolation and the active interface. Setup accepts private networks of /16 or smaller address space. If a VPN owns the default route, specify the physical device with `--interface`.
+- **Setup works but status is offline** — Open System Settings → Privacy & Security → Local Network and enable Python. A LaunchAgent needs its own permission even if Terminal works. See [Apple TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy). Check the printer address and consider a DHCP reservation. The bridge also tries Bonjour by UUID.
+- **Job failed** — Check the paper tray before resending. One job accepts one document of up to 30 pages. Limits include 64 MiB per HTTP request, 45 seconds to receive it, 8 active jobs, 128 MiB queued, 50 million pixels per input image or raster page and 512 MiB of converted output. Conversion runs in a separate process for up to 100 seconds. Temporary files are unlinked immediately. Restarting discards pending jobs and in-memory history.
+- **Service management** — Wait for active jobs to finish. Use the following commands from the logged-in Mac user account.
+
+```sh
+service="gui/$(id -u)/com.local.airprint-bridge"
+launchctl print "$service"
+tail -n 10 ~/.config/airprint-bridge/{service,error}.log
+# Restart after editing configuration or rebuilding with make
+launchctl kickstart -k "$service"
+# Stop for this login session
+launchctl bootout "$service"
+# Start again after stopping
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.local.airprint-bridge.plist
+```
+
+To uninstall, stop the service and move the plist out of LaunchAgents. Archive the local configuration separately. For development run `make check` and `make test`. Tests use a loopback printer and never print on paper.

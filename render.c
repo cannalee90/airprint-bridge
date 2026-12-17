@@ -12,7 +12,19 @@
 #include <unistd.h>
 
 #define REQUIRE(ok) do { if (!(ok)) { fprintf(stderr, "변환 오류 %d\n", __LINE__); exit(1); } } while (0)
-enum { MAX_PAGES = 30, MAX_PIXELS = 50000000, X_MARGIN = 81, Y_MARGIN = 119 };
+enum { MAX_PAGES = 30, MAX_PIXELS = 50000000 };
+
+// 변환 프로세스 하나는 한 작업만 처리한다.
+static pwg_media_t *paper;
+static unsigned dpi, left, right, top, bottom;
+static const char *sides, *back;
+static bool force_color;
+
+static unsigned margin(const char *value) {
+    int n = atoi(value);
+    REQUIRE(n >= 0 && n <= 5000);
+    return (n * dpi + 2539) / 2540;
+}
 
 static void limit(int kind, rlim_t max) {
     struct rlimit bounds = {max, max};
@@ -36,8 +48,8 @@ static void check_size(size_t w, size_t h) {
 
 static void page(cups_raster_t *out, CGPDFPageRef pdf, CGImageRef image, bool gray) {
     cups_page_header2_t h;
-    REQUIRE(cupsRasterInitPWGHeader(&h, pwgMediaForPWG("iso_a4_210x297mm"),
-                                    gray ? "sgray_8" : "srgb_8", 600, 600, "one-sided", NULL));
+    REQUIRE(cupsRasterInitPWGHeader(&h, paper,
+                                    gray ? "sgray_8" : "srgb_8", dpi, dpi, sides, back));
     h.NumCopies = 1;
     unsigned w = h.cupsWidth, height = h.cupsHeight;
     CGColorSpaceRef space = CGColorSpaceCreateWithName(gray ? kCGColorSpaceGenericGrayGamma2_2 : kCGColorSpaceSRGB);
@@ -45,7 +57,7 @@ static void page(cups_raster_t *out, CGPDFPageRef pdf, CGImageRef image, bool gr
                                             gray ? kCGImageAlphaNone : kCGImageAlphaNoneSkipLast);
     CGColorSpaceRelease(space);
     REQUIRE(ctx);
-    CGRect area = CGRectInset(CGRectMake(0, 0, w, height), X_MARGIN, Y_MARGIN);
+    CGRect area = CGRectMake(left, bottom, w - left - right, height - top - bottom);
     CGContextSetGrayFillColor(ctx, 1, 1);
     CGContextFillRect(ctx, CGRectMake(0, 0, w, height));
     CGContextClipToRect(ctx, area);
@@ -60,7 +72,7 @@ static void page(cups_raster_t *out, CGPDFPageRef pdf, CGImageRef image, bool gr
     } else {
         double iw = CGImageGetWidth(image), ih = CGImageGetHeight(image);
         double scale = fmin(area.size.width / iw, area.size.height / ih);
-        CGContextDrawImage(ctx, CGRectMake((w - iw * scale) / 2, (height - ih * scale) / 2,
+        CGContextDrawImage(ctx, CGRectMake(CGRectGetMidX(area) - iw * scale / 2, CGRectGetMidY(area) - ih * scale / 2,
                                           iw * scale, ih * scale), image);
     }
     CGContextFlush(ctx);
@@ -155,7 +167,7 @@ static void draw_raster(cups_raster_t *out, CFDataRef data, bool gray) {
         CGImageRef img = CGImageCreate(h.cupsWidth, h.cupsHeight, 8, channels * 8, h.cupsBytesPerLine,
                                        space, kCGImageAlphaNone, provider, NULL, true, kCGRenderingIntentDefault);
         REQUIRE(img);
-        page(out, NULL, img, gray || mono);
+        page(out, NULL, img, gray || (mono && !force_color));
         CGImageRelease(img);
         CGColorSpaceRelease(space);
         CGDataProviderRelease(provider);
@@ -166,7 +178,17 @@ static void draw_raster(cups_raster_t *out, CFDataRef data, bool gray) {
 }
 
 int main(int argc, char **argv) {
-    REQUIRE(argc == 3);
+    REQUIRE(argc == 11);
+    force_color = !strcmp(argv[2], "color");
+    paper = pwgMediaForPWG(argv[3]);
+    dpi = atoi(argv[4]);
+    REQUIRE(paper && (dpi == 300 || dpi == 600));
+    sides = argv[5];
+    back = !strcmp(sides, "one-sided") ? NULL : argv[6];
+    left = margin(argv[7]);
+    right = margin(argv[8]);
+    top = margin(argv[9]);
+    bottom = margin(argv[10]);
     pthread_t watcher;
     REQUIRE(pthread_create(&watcher, NULL, watch_memory, NULL) == 0);
     limit(RLIMIT_CPU, 90);
