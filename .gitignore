@@ -1,0 +1,11 @@
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
+.env
+.env.*
+*.local.json
+*.local.toml
+*.local.plist
+*.log
+tmp/
