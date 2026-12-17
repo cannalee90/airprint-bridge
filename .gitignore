@@ -9,3 +9,5 @@ __pycache__/
 *.local.plist
 *.log
 tmp/
+build/
+.ruff_cache/

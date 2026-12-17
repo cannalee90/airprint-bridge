@@ -1,0 +1,11 @@
+{
+  "name": "Example AirPrint",
+  "interface": "<ETHERNET_INTERFACE>",
+  "network": "192.0.2.0/24",
+  "port": 8765,
+  "uuid": "<BRIDGE_UUID>",
+  "printer_ip": "192.0.2.10",
+  "printer_port": 631,
+  "printer_uuid": "<PRINTER_UUID>",
+  "model": "<PRINTER_MAKE_AND_MODEL>"
+}

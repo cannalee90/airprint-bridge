@@ -1,0 +1,330 @@
+"""실제 프린터를 찾지 않고 loopback에서 IPP 양쪽을 구동한다."""
+
+import asyncio
+import os
+import random
+import subprocess
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+
+import ipp
+import jobs
+import transport
+
+
+def sample(kind, pages=1, channels=3):
+    args = ["build/fixture", kind, str(pages)]
+    if kind in ("urf", "pwg-raster"):
+        args.append(str(channels))
+    return subprocess.check_output(args)
+
+
+class Bridge(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.seed = int(os.environ.get("SEED", random.getrandbits(32)))
+        self.rng = random.Random(self.seed)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.directory = Path(self.tmp.name)
+        self.config = {
+            "name": "Test",
+            "model": "Mock",
+            "uuid": str(uuid.uuid4()),
+            "printer_uuid": str(uuid.uuid4()),
+            "network": "127.0.0.0/8",
+            "interface": "lo0",
+            "printer_ip": "127.0.0.1",
+            "port": 0,
+        }
+        self.received = []
+        self.polls = []
+        self.drop = False
+        self.identity = self.config["printer_uuid"]
+        self.config["printer_port"] = await self.listen(self.upstream)
+        self.port = await self.listen(lambda packet: self.queue.dispatch(packet))
+        self.config["port"] = self.port
+        self.queue = jobs.Queue(self.config, self.directory)
+        for mock in (
+            patch("transport.discover", return_value=None),
+            patch("tempfile.tempdir", self.tmp.name),
+        ):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    async def listen(self, dispatch):
+        server = await transport.Listener(self.config["network"], dispatch).bind(
+            "127.0.0.1", 0, "lo0"
+        )
+        self.addAsyncCleanup(server.wait_closed)
+        self.addCleanup(server.close)
+        return server.sockets[0].getsockname()[1]
+
+    def upstream(self, packet):
+        _, op, rid, attrs, data = ipp.parse(packet)
+        if op == ipp.GET_PRINTER:
+            result = ipp.group(
+                ipp.PRINTER,
+                {
+                    "printer-make-and-model": (ipp.TEXT, "Mock"),
+                    "printer-uuid": (ipp.URI, f"urn:uuid:{self.identity}"),
+                },
+            )
+        elif op == ipp.PRINT:
+            self.received.append((attrs, data))
+            if self.drop:
+                return b""
+            result = ipp.group(ipp.JOB, {"job-id": (ipp.INT, 1234)})
+        else:
+            self.polls.append((op, attrs["job-id"]))
+            result = ipp.group(ipp.JOB, {"job-state": (ipp.ENUM, 9)})
+        return ipp.message(0, rid, groups=result)
+
+    async def request(self, op, data=b"", expected=0, **params):
+        tags = {
+            "copies": ipp.INT,
+            "job_id": ipp.INT,
+            "last_document": ipp.BOOL,
+            "document_format": ipp.MIME,
+            "print_color_mode": ipp.KEY,
+            "which_jobs": ipp.KEY,
+        }
+        attrs = {
+            key.replace("_", "-"): (tags[key], value) for key, value in params.items()
+        }
+        rid = self.rng.randrange(1, 2**31)
+        packet = ipp.message(op, rid, attrs) + data
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        writer.write(
+            b"POST /ipp/print HTTP/1.1\r\nContent-Type: application/ipp\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        split = self.rng.randrange(1, len(packet))
+        for chunk in (packet[:split], packet[split:]):
+            writer.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
+        writer.write(b"0\r\n\r\n")
+        line, fields = await transport.headers(reader)
+        response = await transport.body(reader, fields, 1 << 20)
+        writer.close()
+        await writer.wait_closed()
+        version, status, echoed, result, _ = ipp.parse(response)
+        self.assertEqual(
+            (line, version, status, echoed),
+            ("HTTP/1.1 200 OK", 512, expected, rid),
+            self.seed,
+        )
+        return result
+
+    async def terminal(self, number, expected):
+        for _ in range(200):
+            result = await self.request(ipp.GET_JOB, job_id=number)
+            if result["job-state"] >= 7:
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual(result["job-state"], expected, self.seed)
+        self.assertEqual([p.name for p in self.directory.iterdir()], ["last-id"])
+
+    async def test_conversion(self):
+        cases = [
+            ("pdf", 1, 3),
+            ("pdf", 2, 1),
+            ("urf", 1, 1),
+            ("urf", 2, 3),
+            ("jpeg", 1, 3),
+            ("png", 1, 3),
+            ("pwg-raster", 1, 3),
+        ]
+        self.rng.shuffle(cases)
+        for kind, pages, channels in cases:
+            with self.subTest(seed=self.seed, kind=kind, pages=pages):
+                data = sample(kind, pages, channels)
+                fmt = "application/pdf" if kind == "pdf" else "image/" + kind
+                copies = self.rng.randint(2, 99)
+                options = {
+                    "copies": copies,
+                    "print_color_mode": "monochrome"
+                    if channels == 1 and kind == "pdf"
+                    else "auto",
+                }
+                if pages == 1:
+                    result = await self.request(
+                        ipp.PRINT, data, document_format=fmt, **options
+                    )
+                    number = result["job-id"]
+                else:
+                    number = (await self.request(ipp.CREATE, **options))["job-id"]
+                    await self.request(
+                        ipp.SEND,
+                        data,
+                        job_id=number,
+                        document_format=fmt,
+                        last_document=False,
+                    )
+                    await self.request(
+                        ipp.SEND,
+                        data,
+                        expected=0x509,
+                        job_id=number,
+                        document_format=fmt,
+                        last_document=True,
+                    )
+                    await self.request(ipp.SEND, job_id=number, last_document=True)
+                await self.terminal(number, 9)
+                self.assertEqual(self.polls.pop(), (ipp.GET_JOB, 1234))
+                attrs, raster = self.received.pop()
+                self.assertEqual(
+                    (attrs["copies"], attrs["document-format"], raster[:4]),
+                    (copies, "image/pwg-raster", b"RaS2"),
+                )
+                output = await asyncio.to_thread(
+                    subprocess.run,
+                    ["build/fixture"],
+                    input=raster,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    (output.returncode, output.stdout.splitlines()),
+                    (
+                        0,
+                        [b"600 600 18 1" if channels == 1 else b"600 600 19 1"] * pages,
+                    ),
+                )
+                self.assertEqual(self.received, [])
+
+    async def test_delivery(self):
+        data = sample("png")
+        for fault in ("none", "uuid", "loss"):
+            with self.subTest(seed=self.seed, fault=fault):
+                self.drop = fault == "loss"
+                self.identity = (
+                    str(uuid.uuid4())
+                    if fault == "uuid"
+                    else self.config["printer_uuid"]
+                )
+                result = await self.request(
+                    ipp.PRINT,
+                    data,
+                    document_format="image/png",
+                    copies=self.rng.randint(1, 99),
+                )
+                await self.terminal(result["job-id"], 9 if fault == "none" else 8)
+                self.assertEqual(len(self.received), 0 if fault == "uuid" else 1)
+                self.received.clear()
+
+    async def test_lifecycle(self):
+        numbers = set()
+        for _ in range(6):
+            number = (await self.request(ipp.CREATE, copies=self.rng.randint(1, 99)))[
+                "job-id"
+            ]
+            self.assertNotIn(number, numbers)
+            numbers.add(number)
+            await self.request(
+                ipp.SEND,
+                sample("png"),
+                job_id=number,
+                document_format="image/png",
+                last_document=False,
+            )
+            self.assertEqual((await self.request(ipp.GET_JOBS))["job-id"], number)
+            if len(numbers) % 2:
+                await self.request(ipp.CANCEL, job_id=number)
+                await self.terminal(number, 7)
+            else:
+                self.queue.start -= self.rng.randint(121, 300)
+                self.assertEqual(
+                    (await self.request(ipp.GET_JOB, job_id=number))["job-state"],
+                    8,
+                    self.seed,
+                )
+            await self.request(
+                ipp.SEND, job_id=number, last_document=True, expected=0x509
+            )
+            self.assertNotIn("job-id", await self.request(ipp.GET_JOBS))
+        restarted = jobs.Queue(self.config, self.directory)
+        self.port = await self.listen(restarted.dispatch)
+        self.assertNotIn((await self.request(ipp.CREATE))["job-id"], numbers)
+        self.assertEqual(self.received, [])
+
+    async def test_rejection(self):
+        for fmt in ipp.MAGIC:
+            await self.request(ipp.VALIDATE, document_format=fmt)
+            await self.request(
+                ipp.PRINT,
+                b"invalid" + self.rng.randbytes(32),
+                expected=0x40A,
+                document_format=fmt,
+            )
+        for copies in [-1, 0, self.rng.randint(100, 10000)]:
+            await self.request(ipp.CREATE, copies=copies, expected=0x40B)
+        self.assertNotIn("job-id", await self.request(ipp.GET_JOBS, which_jobs="all"))
+        self.assertEqual(self.received, [])
+
+    async def test_access(self):
+        listener = transport.Listener("192.0.2.0/25", self.queue.dispatch)
+        for n in [self.rng.randint(1, 126), self.rng.randint(128, 254)]:
+            for method, path, mime, status in [
+                ("POST", "/ipp/print", "application/ipp", 200),
+                ("GET", "/ipp/print", "application/ipp", 405),
+                ("POST", "/wrong", "application/ipp", 404),
+                ("POST", "/ipp/print", "text/plain", 415),
+            ]:
+                reader = asyncio.StreamReader()
+                packet = ipp.message(ipp.GET_PRINTER, 1)
+                reader.feed_data(
+                    f"{method} {path} HTTP/1.1\r\nContent-Type: {mime}\r\nContent-Length: {len(packet)}\r\n\r\n".encode()
+                    + packet
+                )
+                writer = Mock()
+                writer.drain = AsyncMock()
+                writer.get_extra_info.return_value = (f"192.0.2.{n}", 0)
+                await listener.handle(reader, writer)
+                self.assertEqual(
+                    int(writer.write.call_args.args[0].split()[1]),
+                    status if n < 128 else 403,
+                    self.seed,
+                )
+
+    async def test_ipptool(self):
+        uri = f"ipp://127.0.0.1:{self.port}/ipp/print"
+        for test in ("get-printer-attributes.test", "validate-job.test"):
+            proc = await asyncio.create_subprocess_exec(
+                "/usr/bin/ipptool",
+                "-V",
+                "2.0",
+                "-t",
+                "-f",
+                "/usr/share/cups/ipptool/onepage-a4.pdf",
+                uri,
+                test,
+                stdout=asyncio.subprocess.PIPE,
+            )
+            output, _ = await proc.communicate()
+            self.assertEqual(proc.returncode, 0, output)
+        self.assertEqual(self.received, [])
+
+    async def test_limits(self):
+        for pages in [1, self.rng.randint(31, 40)]:
+            result = await self.request(
+                ipp.PRINT, sample("pdf", pages), document_format="application/pdf"
+            )
+            await self.terminal(result["job-id"], 9 if pages == 1 else 8)
+            self.assertEqual(len(self.received), 1, self.seed)
+
+    async def test_queued_cancel(self):
+        data = sample("png")
+        first, second = await asyncio.gather(
+            *(
+                self.request(ipp.PRINT, data, document_format="image/png", copies=n)
+                for n in (1, 2)
+            )
+        )
+        first, second = sorted((first, second), key=lambda job: job["job-id"])
+        await self.request(ipp.CANCEL, job_id=second["job-id"])
+        await self.terminal(first["job-id"], 9)
+        await self.terminal(second["job-id"], 7)
+        self.assertEqual(
+            [a["copies"] for a, _ in self.received], [first["copies"]], self.seed
+        )
