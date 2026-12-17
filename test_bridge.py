@@ -328,3 +328,30 @@ class Bridge(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [a["copies"] for a, _ in self.received], [first["copies"]], self.seed
         )
+
+    async def test_continue_before_chunked_response(self):
+        # 프린터가 Expect 헤더 없이도 100 응답을 먼저 보내는 경우를 재현한다.
+        async def respond(reader, writer):
+            _, fields = await transport.headers(reader)
+            await transport.body(reader, fields, 65536)
+            data = ipp.message(
+                0,
+                1,
+                groups=ipp.group(
+                    ipp.PRINTER, {"printer-make-and-model": (ipp.TEXT, "Mock")}
+                ),
+            )
+            writer.write(
+                b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/ipp\r\n\r\n"
+                + b"%x\r\n" % len(data)
+                + data
+                + b"\r\n0\r\n\r\n"
+            )
+            await writer.drain()
+            writer.close()
+
+        async with await asyncio.start_server(respond, "127.0.0.1", 0) as server:
+            self.config["printer_port"] = server.sockets[0].getsockname()[1]
+            printer = transport.Printer(self.config, "127.0.0.1")
+            attrs = await printer.request(ipp.GET_PRINTER)
+            self.assertEqual(attrs["printer-make-and-model"], "Mock")

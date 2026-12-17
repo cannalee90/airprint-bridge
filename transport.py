@@ -195,6 +195,8 @@ class Printer:
                     writer.write(chunk)
                     await writer.drain()
             line, fields = await headers(reader)
+            if line.split()[1:2] == ["100"]:
+                line, fields = await headers(reader)
             if line.split()[1:2] != ["200"]:
                 raise OSError("HTTP 오류")
             _, status, request, result, _ = ipp.parse(
